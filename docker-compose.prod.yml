@@ -1,0 +1,84 @@
+version: '3.8'
+
+# Production override for docker-compose.yml
+# Usage: docker-compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env.docker up -d
+#
+# This file enables:
+#   - TLS + authentication (xpack.security.enabled=true)
+#   - Multi-node cluster discovery
+#   - CA certificate extraction for the Go app
+
+services:
+  elasticsearch:
+    environment:
+      - xpack.security.enabled=true
+      - xpack.security.http.ssl.enabled=true
+      - xpack.security.transport.ssl.enabled=true
+      - xpack.security.transport.ssl.verification_mode=certificate
+      - xpack.security.transport.ssl.keystore.path=elastic-certificates.p12
+      - xpack.security.transport.ssl.truststore.path=elastic-certificates.p12
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD:-changeme}
+      - cluster.name=${CLUSTER_NAME:-fra-cluster}
+      - cluster.initial_master_nodes=${INITIAL_MASTER_NODES:-fra-elasticsearch}
+      - discovery.seed_hosts=${SEED_HOSTS:-fra-elasticsearch}
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+      - ./docker/elasticsearch/certs:/usr/share/elasticsearch/config/certs:ro
+
+  elasticsearch-setup:
+    environment:
+      - ES_REPLICAS=${ES_REPLICAS:-1}
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD:-changeme}
+    entrypoint: >
+      sh -c "
+        echo 'Waiting for Elasticsearch with auth...' &&
+        until curl -sf -u elastic:$$ELASTIC_PASSWORD https://elasticsearch:9200 --cacert /certs/http_ca.crt; do sleep 3; done &&
+        echo 'Applying index template with ES_REPLICAS='$$ES_REPLICAS &&
+        curl -s -X PUT 'https://elasticsearch:9200/_index_template/fra_defaults'
+          -u elastic:$$ELASTIC_PASSWORD
+          --cacert /certs/http_ca.crt
+          -H 'Content-Type: application/json'
+          -d '{
+            \"index_patterns\": [\"fra_*\"],
+            \"template\": {
+              \"settings\": {
+                \"number_of_replicas\": '$$ES_REPLICAS'
+              }
+            }
+          }' &&
+        echo 'Copying CA cert for app use...' &&
+        cp /certs/http_ca.crt /shared/http_ca.crt &&
+        echo 'Done.'
+      "
+    volumes:
+      - ./docker/elasticsearch/certs:/certs:ro
+      - ./docker/elasticsearch/shared:/shared
+
+  # One-time helper: run this to auto-generate certs and set the elastic password.
+  # Usage: docker-compose -f docker-compose.yml -f docker-compose.prod.yml run --rm elasticsearch-certs
+  elasticsearch-certs:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.12.0
+    container_name: fra-es-certs
+    environment:
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD:-changeme}
+    volumes:
+      - ./docker/elasticsearch/certs:/usr/share/elasticsearch/config/certs
+    entrypoint: >
+      bash -c "
+        if [ ! -f config/certs/http_ca.crt ]; then
+          echo 'Generating CA and node certs...' &&
+          elasticsearch-certutil ca --silent --pem -out config/certs/ca.zip &&
+          unzip config/certs/ca.zip -d config/certs &&
+          elasticsearch-certutil cert --silent --pem
+            --ca-cert config/certs/ca/ca.crt
+            --ca-key config/certs/ca/ca.key
+            -out config/certs/certs.zip &&
+          unzip config/certs/certs.zip -d config/certs &&
+          cp config/certs/ca/ca.crt config/certs/http_ca.crt &&
+          echo 'Certs ready at ./docker/elasticsearch/certs/'
+        else
+          echo 'Certs already exist, skipping.'
+        fi
+      "
+    profiles:
+      - setup

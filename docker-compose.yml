@@ -1,0 +1,51 @@
+version: '3.8'
+
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.12.0
+    container_name: fra-elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms${ES_HEAP_SIZE:-512m} -Xmx${ES_HEAP_SIZE:-512m}
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    mem_limit: ${ES_MEM_LIMIT:-1g}
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  elasticsearch-setup:
+    image: curlimages/curl:latest
+    container_name: fra-elasticsearch-setup
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    environment:
+      - ES_REPLICAS=${ES_REPLICAS:-0}
+    entrypoint: >
+      sh -c "
+        echo 'Applying index template with ES_REPLICAS='$$ES_REPLICAS &&
+        curl -s -X PUT 'http://elasticsearch:9200/_index_template/fra_defaults'
+          -H 'Content-Type: application/json'
+          -d '{
+            \"index_patterns\": [\"fra_*\"],
+            \"template\": {
+              \"settings\": {
+                \"number_of_replicas\": '$$ES_REPLICAS'
+              }
+            }
+          }' &&
+        echo 'Done.'
+      "
+    restart: on-failure
+
+volumes:
+  esdata:
+    driver: local
